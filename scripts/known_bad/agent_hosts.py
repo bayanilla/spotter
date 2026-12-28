@@ -19,7 +19,8 @@ How it is merged:
     The name says which tool, at what level, where and when, so every match shows it.
 
 Run it again whenever known_bad.csv is rebuilt (build.py writes only the published rows) or the list
-changes. It is idempotent: rows it added earlier are dropped first and published rows restored.
+changes. It also incorporates the versioned reports_weekly.csv input, if present.
+It is idempotent: rows it added earlier are dropped first and published rows restored.
 
   python scripts/known_bad/agent_hosts.py scripts/known_bad/agent_hosts_2026_12.csv spotter/data/known_bad.csv
 
@@ -31,6 +32,7 @@ import csv
 import hashlib
 import io
 import ipaddress
+from pathlib import Path
 import sys
 
 LIST = "AI agent hosts list"
@@ -40,6 +42,8 @@ LEVEL = {"confirmed": "high", "probable": "medium"}
 RANK = {"high": 0, "medium": 1, "low": 2, "": 3}
 HEADER = ["address", "name", "confidence", "reference", "tools", "first_seen", "last_seen"]
 NOTE = "# Merged by scripts/known_bad/agent_hosts.py:"
+WEEKLY_MARK = "Weekly IOC review: "
+WEEKLY_REPORTS = Path(__file__).with_name("reports_weekly.csv")
 
 
 def describe(r: dict) -> str:
@@ -71,6 +75,8 @@ def published(path: str) -> tuple[list[str], list[list[str]]]:
                     comments.append(",".join(row))
                 continue
             if row[0] == "address":
+                continue
+            if row[1].startswith(WEEKLY_MARK):
                 continue
             if len(row) > 3 and row[3].endswith(REFERENCE):
                 continue
@@ -123,6 +129,24 @@ def merge(list_path: str, bundled_path: str) -> str:
         w.writerow(row + extra[row[0]])
     for row in added:
         w.writerow(row)
+    # Append verified campaign-linked weekly records only if not already covered.
+    # The versioned input survives a build.py + agent_hosts.py rebuild.
+    if WEEKLY_REPORTS.exists():
+        nets = [ipaddress.ip_network(row[0]) for row in rows + added]
+        with WEEKLY_REPORTS.open(encoding="utf-8", newline="") as fh:
+            weekly = csv.reader(fh)
+            if next(weekly) != HEADER:
+                raise ValueError("Invalid weekly IOC header")
+            for row in weekly:
+                if len(row) != len(HEADER) or not row[1].startswith(WEEKLY_MARK):
+                    raise ValueError("Invalid weekly IOC row")
+                net = ipaddress.ip_network(row[0])
+                if net.num_addresses != 1 or row[2] not in LEVEL.values() or not row[3].startswith("https://"):
+                    raise ValueError("Invalid weekly IOC address, confidence or reference")
+                if any(net.version == n.version and net.subnet_of(n) for n in nets):
+                    continue
+                w.writerow(row)
+                nets.append(net)
     return out.getvalue()
 
 
